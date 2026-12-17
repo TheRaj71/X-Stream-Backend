@@ -12,7 +12,7 @@ import traceback
 
 DELAY = 2
 
-tmdb = aioTMDb(key=Telegram.TMDB_API, language="en-US", region="US")
+tmdb = aioTMDb(api_key=Telegram.TMDB_API, language="en-US", region="US")
 
 
 def detect_episode_pack(filename: str, parsed: dict) -> dict:
