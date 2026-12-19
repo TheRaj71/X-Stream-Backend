@@ -352,14 +352,19 @@ class Database:
         page_size: int,
         genres: Optional[List[str]] = None,
         genre_mode: str = "any",
+        provider_id: Optional[int] = None,
+        provider_name: Optional[str] = None,
     ) -> dict:
         skip = (page - 1) * page_size
         sort_criteria = [(field, ASCENDING if direction == "asc" else DESCENDING)
                         for field, direction in sort_params]
-        genre_filter = self._genre_filter(genres, genre_mode)
+        match_filter = self._combine_filters(
+            self._genre_filter(genres, genre_mode),
+            self._provider_filter(provider_id=provider_id, provider_name=provider_name),
+        )
 
         pipeline = [
-            *([{"$match": genre_filter}] if genre_filter else []),
+            *([{"$match": match_filter}] if match_filter else []),
             {"$sort": dict(sort_criteria)},
             {"$facet": {
                 "metadata": [{"$count": "total_count"}],
@@ -379,14 +384,19 @@ class Database:
         page_size: int,
         genres: Optional[List[str]] = None,
         genre_mode: str = "any",
+        provider_id: Optional[int] = None,
+        provider_name: Optional[str] = None,
     ) -> dict:
         skip = (page - 1) * page_size
         sort_criteria = [(field, ASCENDING if direction == "asc" else DESCENDING)
                         for field, direction in sort_params]
-        genre_filter = self._genre_filter(genres, genre_mode)
+        match_filter = self._combine_filters(
+            self._genre_filter(genres, genre_mode),
+            self._provider_filter(provider_id=provider_id, provider_name=provider_name),
+        )
 
         pipeline = [
-            *([{"$match": genre_filter}] if genre_filter else []),
+            *([{"$match": match_filter}] if match_filter else []),
             {"$sort": dict(sort_criteria)},
             {"$facet": {
                 "metadata": [{"$count": "total_count"}],
@@ -508,6 +518,209 @@ class Database:
         if genre_mode == "all":
             return {"genres": {"$all": clean_genres}}
         return {"genres": {"$in": clean_genres}}
+
+    def _combine_filters(self, *filters: dict) -> dict:
+        active = [item for item in filters if item]
+        if not active:
+            return {}
+        if len(active) == 1:
+            return active[0]
+        return {"$and": active}
+
+    def _provider_filter(
+        self,
+        provider_id: Optional[int] = None,
+        provider_ids: Optional[List[int]] = None,
+        provider_name: Optional[str] = None,
+    ) -> dict:
+        conditions = []
+        ids = []
+        if provider_id is not None:
+            ids.append(int(provider_id))
+        for item in provider_ids or []:
+            if item is not None and int(item) not in ids:
+                ids.append(int(item))
+        if ids:
+            if len(ids) == 1:
+                conditions.append({"watch_providers.provider_id": ids[0]})
+            else:
+                conditions.append({"watch_providers.provider_id": {"$in": ids}})
+        if provider_name and provider_name.strip():
+            conditions.append({
+                "watch_providers.name": {"$regex": escape(provider_name.strip()), "$options": "i"}
+            })
+        if not conditions:
+            return {}
+        if len(conditions) == 1:
+            return conditions[0]
+        return {"$or": conditions}
+
+    async def get_providers(self, media_type: str = "all", limit: int = 24) -> dict:
+        pipeline = [
+            {"$match": {"watch_providers.0": {"$exists": True}}},
+            {"$project": {"tmdb_id": 1, "watch_providers": 1}},
+            {"$unwind": "$watch_providers"},
+            {"$match": {"watch_providers.provider_id": {"$ne": None}}},
+            {"$group": {
+                "_id": {
+                    "provider_id": "$watch_providers.provider_id",
+                    "tmdb_id": "$tmdb_id",
+                },
+                "name": {"$first": "$watch_providers.name"},
+                "logo": {"$first": "$watch_providers.logo"},
+            }},
+            {"$group": {
+                "_id": "$_id.provider_id",
+                "name": {"$first": "$name"},
+                "logo": {"$first": "$logo"},
+                "count": {"$sum": 1},
+            }},
+        ]
+
+        merged: Dict[int, dict] = {}
+        collections = []
+        if media_type in ("all", "movie"):
+            collections.append(("movie", self.movie_collection))
+        if media_type in ("all", "tv", "tvshow"):
+            collections.append(("tv", self.tv_collection))
+
+        for kind, collection in collections:
+            if collection is None:
+                continue
+            rows = await collection.aggregate(pipeline).to_list(None)
+            for row in rows:
+                pid = int(row["_id"])
+                entry = merged.setdefault(pid, {
+                    "provider_id": pid,
+                    "name": row.get("name") or "",
+                    "logo": row.get("logo") or "",
+                    "movie_count": 0,
+                    "tv_count": 0,
+                    "count": 0,
+                })
+                if not entry["name"] and row.get("name"):
+                    entry["name"] = row["name"]
+                if not entry["logo"] and row.get("logo"):
+                    entry["logo"] = row["logo"]
+                row_count = int(row.get("count") or 0)
+                if kind == "movie":
+                    entry["movie_count"] += row_count
+                else:
+                    entry["tv_count"] += row_count
+                entry["count"] = entry["movie_count"] + entry["tv_count"]
+
+        providers = sorted(
+            merged.values(),
+            key=lambda item: (-item["count"], item["name"].lower()),
+        )
+        return {
+            "total_count": len(providers),
+            "providers": providers[:max(limit, 1)],
+        }
+
+    async def get_by_provider(
+        self,
+        provider_id: Optional[int] = None,
+        provider_ids: Optional[List[int]] = None,
+        provider_name: Optional[str] = None,
+        media_type: str = "all",
+        page: int = 1,
+        page_size: int = 20,
+        sort_by: str = "updated_on:desc",
+    ) -> dict:
+        query = self._provider_filter(
+            provider_id=provider_id,
+            provider_ids=provider_ids,
+            provider_name=provider_name,
+        )
+        if not query:
+            return {"total_count": 0, "results": [], "provider": None}
+
+        if ":" in sort_by:
+            sort_field, sort_dir = sort_by.split(":", 1)
+        else:
+            sort_field, sort_dir = sort_by, "desc"
+        allowed_fields = {"updated_on", "rating", "release_year", "popularity", "title"}
+        if sort_field not in allowed_fields:
+            sort_field = "updated_on"
+        reverse = sort_dir.lower() != "asc"
+        mongo_dir = DESCENDING if reverse else ASCENDING
+
+        skip = (page - 1) * page_size
+        fetch_limit = skip + page_size
+
+        projection = {
+            "_id": 1,
+            "tmdb_id": 1,
+            "title": 1,
+            "genres": 1,
+            "description": 1,
+            "rating": 1,
+            "popularity": 1,
+            "release_year": 1,
+            "poster": 1,
+            "backdrop": 1,
+            "trailer_url": 1,
+            "media_type": 1,
+            "updated_on": 1,
+            "total_seasons": 1,
+            "total_episodes": 1,
+            "runtime": 1,
+            "languages": 1,
+            "rip": 1,
+            "watch_providers": 1,
+        }
+
+        combined: List[dict] = []
+        total_count = 0
+        targets = []
+        if media_type in ("all", "movie"):
+            targets.append(self.movie_collection)
+        if media_type in ("all", "tv", "tvshow"):
+            targets.append(self.tv_collection)
+
+        for collection in targets:
+            if collection is None:
+                continue
+            cursor = collection.find(query, projection).sort([(sort_field, mongo_dir), ("rating", DESCENDING)]).limit(fetch_limit)
+            docs = [self._convert_object_id(doc) for doc in await cursor.to_list(fetch_limit)]
+            combined.extend(docs)
+            total_count += await collection.count_documents(query)
+
+        def sort_key(item: dict):
+            if sort_field == "title":
+                return (str(item.get("title") or "").lower(), float(item.get("rating") or 0))
+            if sort_field == "updated_on":
+                return (item.get("updated_on") or datetime.min, float(item.get("rating") or 0))
+            return (float(item.get(sort_field) or 0), item.get("updated_on") or datetime.min)
+
+        combined.sort(key=sort_key, reverse=reverse)
+
+        provider_info = None
+        target_ids = set(provider_ids or [])
+        if provider_id is not None:
+            target_ids.add(int(provider_id))
+        for doc in combined:
+            for wp in doc.get("watch_providers") or []:
+                wp_id = wp.get("provider_id")
+                wp_name = wp.get("name") or ""
+                id_match = wp_id is not None and int(wp_id) in target_ids
+                name_match = bool(provider_name and provider_name.strip().lower() in wp_name.lower())
+                if id_match or name_match:
+                    provider_info = {
+                        "provider_id": wp_id,
+                        "name": wp_name,
+                        "logo": wp.get("logo") or "",
+                    }
+                    break
+            if provider_info:
+                break
+
+        return {
+            "total_count": total_count,
+            "provider": provider_info,
+            "results": combined[skip:skip + page_size],
+        }
 
     def _exact_text_regex(self, value: str) -> dict:
         return {"$regex": f"^{escape(value)}$", "$options": "i"}

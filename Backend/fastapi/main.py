@@ -118,7 +118,9 @@ async def get_sorted_tv_shows(
     page: int = Query(default=1, ge=1, description="Page number to return"),
     page_size: int = Query(default=10, ge=1, description="Number of TV shows per page"),
     genres: Optional[str] = Query(default=None, description="Comma-separated genres to filter by"),
-    genre_mode: str = Query(default="any", pattern="^(any|all)$", description="Match any selected genre or all selected genres")
+    genre_mode: str = Query(default="any", pattern="^(any|all)$", description="Match any selected genre or all selected genres"),
+    provider_id: Optional[int] = Query(default=None, description="TMDB watch provider ID to filter by"),
+    provider: Optional[str] = Query(default=None, description="Watch provider name to filter by"),
 ):
     try:
         sort_params = [tuple(param.split(":")) for param in sort_by]
@@ -128,6 +130,8 @@ async def get_sorted_tv_shows(
             page_size,
             genres=parse_genres(genres),
             genre_mode=genre_mode,
+            provider_id=provider_id,
+            provider_name=provider,
         )
         return sorted_tv_shows
     except Exception as e:
@@ -139,7 +143,9 @@ async def get_sorted_movies(
     page: int = Query(default=1, ge=1, description="Page number to return"),
     page_size: int = Query(default=10, ge=1, description="Number of movies per page"),
     genres: Optional[str] = Query(default=None, description="Comma-separated genres to filter by"),
-    genre_mode: str = Query(default="any", pattern="^(any|all)$", description="Match any selected genre or all selected genres")
+    genre_mode: str = Query(default="any", pattern="^(any|all)$", description="Match any selected genre or all selected genres"),
+    provider_id: Optional[int] = Query(default=None, description="TMDB watch provider ID to filter by"),
+    provider: Optional[str] = Query(default=None, description="Watch provider name to filter by"),
 ):
     try:
         sort_params = [tuple(param.split(":")) for param in sort_by]
@@ -149,6 +155,8 @@ async def get_sorted_movies(
             page_size,
             genres=parse_genres(genres),
             genre_mode=genre_mode,
+            provider_id=provider_id,
+            provider_name=provider,
         )
         return sorted_movies
     except Exception as e:
@@ -207,6 +215,53 @@ async def get_mixed_collection(
         )
     except HTTPException:
         raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/providers", response_model=dict)
+async def get_providers(
+    media_type: str = Query(default="all", pattern="^(all|movie|tv|tvshow)$"),
+    limit: int = Query(default=24, ge=1, le=100, description="Maximum number of providers to return"),
+):
+    """
+    Return streaming platforms present in the library with logo and movie/series counts.
+    """
+    try:
+        return await db.get_providers(media_type=media_type, limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/provider/{provider_id}", response_model=dict)
+async def get_media_by_provider(
+    provider_id: int,
+    media_type: str = Query(default="all", pattern="^(all|movie|tv|tvshow)$"),
+    page: int = Query(default=1, ge=1, description="Page number to return"),
+    page_size: int = Query(default=20, ge=1, le=100, description="Number of items per page"),
+    sort_by: str = Query(default="updated_on:desc", description="Sort field and direction, e.g. updated_on:desc"),
+    provider: Optional[str] = Query(default=None, description="Optional fallback provider name substring"),
+    alias_ids: Optional[str] = Query(default=None, description="Optional comma-separated alternate TMDB provider IDs"),
+):
+    """
+    Mixed, paginated movie/series wall for a specific streaming platform (OTT provider).
+    """
+    try:
+        extra_ids: List[int] = []
+        if alias_ids:
+            for part in alias_ids.split(","):
+                part = part.strip()
+                if part.isdigit():
+                    extra_ids.append(int(part))
+        return await db.get_by_provider(
+            provider_id=provider_id,
+            provider_ids=extra_ids,
+            provider_name=provider,
+            media_type=media_type,
+            page=page,
+            page_size=page_size,
+            sort_by=sort_by,
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
