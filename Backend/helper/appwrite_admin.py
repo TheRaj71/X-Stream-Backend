@@ -5,6 +5,8 @@ import json
 import re
 import secrets
 import string
+import threading
+import time as monotonic_time
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -27,6 +29,25 @@ DURATION_RE = re.compile(
     r"^(?P<amount>\d+)\s*(?P<unit>m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$",
     re.IGNORECASE,
 )
+_AUTH_CACHE_TTL_VALID = 90.0
+_AUTH_CACHE_TTL_INVALID = 15.0
+_auth_cache_lock = threading.Lock()
+_auth_cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
+
+
+def invalidate_stremio_auth_cache(email: Optional[str] = None) -> None:
+    normalized = email.strip().lower() if email else None
+    with _auth_cache_lock:
+        if not normalized:
+            _auth_cache.clear()
+            return
+        stale_keys = [
+            key
+            for key, (_, user) in _auth_cache.items()
+            if (user and str(user.get("email", "")).lower() == normalized) or key.endswith(f":{normalized}")
+        ]
+        for key in stale_keys:
+            _auth_cache.pop(key, None)
 
 
 class AppwriteAdminError(Exception):
@@ -182,28 +203,34 @@ def _row_dict(value: Any) -> Dict[str, Any]:
 
 
 class AppwriteAdmin:
-    def __init__(self):
-        missing = [
-            name
-            for name, value in {
-                "APPWRITE_PROJECT_ID": Telegram.APPWRITE_PROJECT_ID,
-                "APPWRITE_API_KEY": Telegram.APPWRITE_API_KEY,
-            }.items()
-            if not value
-        ]
+    def __init__(self, require_api_key: bool = True):
+        required = {
+            "APPWRITE_PROJECT_ID": Telegram.APPWRITE_PROJECT_ID,
+        }
+        if require_api_key:
+            required["APPWRITE_API_KEY"] = Telegram.APPWRITE_API_KEY
+
+        missing = [name for name, value in required.items() if not value]
         if missing:
             raise AppwriteAdminError(f"Missing Appwrite config: {', '.join(missing)}")
 
-        client = Client()
-        client.set_endpoint(Telegram.APPWRITE_ENDPOINT)
-        client.set_project(Telegram.APPWRITE_PROJECT_ID)
-        client.set_key(Telegram.APPWRITE_API_KEY)
-
-        self.users = Users(client)
-        self.tables = TablesDB(client)
         self.database_id = Telegram.APPWRITE_DATABASE_ID
         self.subscriptions_table_id = Telegram.APPWRITE_SUBSCRIPTIONS_TABLE_ID
         self.watchlist_table_id = Telegram.APPWRITE_WATCHLIST_TABLE_ID
+        self.users = None
+        self.tables = None
+
+        if Telegram.APPWRITE_API_KEY:
+            client = Client()
+            client.set_endpoint(Telegram.APPWRITE_ENDPOINT)
+            client.set_project(Telegram.APPWRITE_PROJECT_ID)
+            client.set_key(Telegram.APPWRITE_API_KEY)
+            self.users = Users(client)
+            self.tables = TablesDB(client)
+
+    def _require_admin_clients(self) -> None:
+        if self.users is None or self.tables is None:
+            raise AppwriteAdminError("Missing Appwrite config: APPWRITE_API_KEY")
 
     def grant_premium(self, email: str, expiry_arg: str) -> PremiumResult:
         email = validate_email(email)
@@ -255,6 +282,7 @@ class AppwriteAdmin:
                 data={**row_data, "createdAt": now_iso},
             ))
 
+        invalidate_stremio_auth_cache(email)
         return PremiumResult(
             user=user,
             row=row,
@@ -287,6 +315,7 @@ class AppwriteAdmin:
         return f"{payload_part}.{_base64url_encode(signature)}"
 
     def verify_stremio_token(self, token: str) -> Optional[Dict[str, Any]]:
+        self._require_admin_clients()
         try:
             payload_part, signature_part = token.split(".", 1)
             expected = hmac.new(
@@ -304,11 +333,37 @@ class AppwriteAdmin:
 
             email = validate_email(payload.get("email", ""))
             user_id = str(payload.get("userId") or "")
-            user = self._get_user_by_email(email)
-            if not user or user.get("$id") != user_id or user.get("status") is not True:
+            if not user_id:
                 return None
 
-            return user
+            cache_key = f"{user_id}:{email}"
+            now = monotonic_time.monotonic()
+            with _auth_cache_lock:
+                cached = _auth_cache.get(cache_key)
+                if cached and cached[0] > now:
+                    return cached[1]
+
+            user = self._get_user_by_id(user_id)
+            if not user:
+                user = self._get_user_by_email(email)
+
+            authorized_user: Optional[Dict[str, Any]] = None
+            if (
+                user
+                and user.get("$id") == user_id
+                and str(user.get("email", "")).lower() == email
+                and user.get("status") is True
+                and self.has_active_subscription(user_id, email)
+            ):
+                authorized_user = user
+
+            ttl = _AUTH_CACHE_TTL_VALID if authorized_user else _AUTH_CACHE_TTL_INVALID
+            with _auth_cache_lock:
+                _auth_cache[cache_key] = (now + ttl, authorized_user)
+
+            return authorized_user
+        except AppwriteAdminError:
+            raise
         except Exception:
             return None
 
@@ -353,6 +408,7 @@ class AppwriteAdmin:
             )
             self.users.delete(user_id=user_id)
 
+        invalidate_stremio_auth_cache(email)
         return DeleteResult(
             email=email,
             user_id=user_id,
@@ -378,6 +434,14 @@ class AppwriteAdmin:
             watchlist_count=watchlist_count,
             stremio_token=self.create_stremio_token(user) if user else None,
         )
+
+    def _get_user_by_id(self, user_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            return _sdk_dict(self.users.get(user_id=user_id))
+        except AppwriteException as error:
+            if getattr(error, "code", None) == 404:
+                return None
+            raise
 
     def _get_user_by_email(self, email: str) -> Optional[Dict[str, Any]]:
         users = _sdk_dict(self.users.list(search=email, queries=[Query.limit(25)])).get("users", [])

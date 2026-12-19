@@ -4,11 +4,13 @@ from re import escape
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, unquote_plus
 
+from appwrite.exception import AppwriteException
 from fastapi import APIRouter, Header, HTTPException, Request
 
 from Backend import __version__, db
 from Backend.config import Telegram
 from Backend.helper.appwrite_admin import AppwriteAdmin, AppwriteAdminError
+from Backend.logger import LOGGER
 
 
 router = APIRouter(prefix="/stremio", tags=["stremio-addon"])
@@ -29,10 +31,10 @@ FEATURED_GENRES = [
 ]
 KDRAMA_LANGUAGES = ["ko", "Korean"]
 LANGUAGE_CATALOGS = {
-    "xstream-hindi": "Hindi",
-    "xstream-english": "English",
-    "xstream-tamil": "Tamil",
-    "xstream-telugu": "Telugu",
+    "xstream-hindi": (["hi", "Hindi"], "Hindi"),
+    "xstream-english": (["en", "English"], "English"),
+    "xstream-tamil": (["ta", "Tamil"], "Tamil"),
+    "xstream-telugu": (["te", "Telugu"], "Telugu"),
 }
 QUALITY_CATALOGS = {
     "xstream-4k": ("2160p|4k|uhd", "4K Picks"),
@@ -74,18 +76,18 @@ for genre in FEATURED_GENRES:
         "poster_shape": "landscape",
     }
 
-for catalog_id, language in LANGUAGE_CATALOGS.items():
+for catalog_id, (language_values, language_name) in LANGUAGE_CATALOGS.items():
     CATALOGS[f"{catalog_id}-movies"] = {
         "type": "movie",
-        "name": language,
+        "name": language_name,
         "source": "language",
-        "language": language,
+        "language": language_values,
     }
     CATALOGS[f"{catalog_id}-series"] = {
         "type": "series",
-        "name": language,
+        "name": language_name,
         "source": "language",
-        "language": language,
+        "language": language_values,
     }
 
 for catalog_id, (quality, name) in QUALITY_CATALOGS.items():
@@ -213,12 +215,15 @@ def _anime_content_query() -> Dict[str, Any]:
     }
 
 
-def _catalog_extra() -> List[Dict[str, Any]]:
-    return [
-        {"name": "search", "isRequired": False},
+def _catalog_extra(allow_search: bool = False) -> List[Dict[str, Any]]:
+    extra: List[Dict[str, Any]] = []
+    if allow_search:
+        extra.append({"name": "search", "isRequired": False})
+    extra.extend([
         {"name": "genre", "isRequired": False, "options": GENRE_OPTIONS},
         {"name": "skip", "isRequired": False},
-    ]
+    ])
+    return extra
 
 
 def _parse_stremio_id(stremio_id: str) -> Tuple[int, Optional[int], Optional[int]]:
@@ -282,10 +287,18 @@ def _preview_meta(document: Dict[str, Any], poster_shape: str = "poster") -> Dic
     }
 
 
+def _format_runtime(value: Any) -> Optional[str]:
+    if value in (None, "", 0):
+        return None
+    if isinstance(value, (int, float)):
+        return f"{int(value)} min"
+    return str(value)
+
+
 def _full_meta(document: Dict[str, Any]) -> Dict[str, Any]:
     meta = _preview_meta(document)
     meta.update({
-        "runtime": document.get("runtime"),
+        "runtime": _format_runtime(document.get("runtime")),
     })
 
     if meta["type"] == "series":
@@ -371,18 +384,26 @@ def _stream_title(item: Dict[str, Any], prefix: str = "") -> str:
     return " | ".join(str(part) for part in parts if part)
 
 
+def _is_not_web_ready(filename: Optional[str]) -> bool:
+    if not filename:
+        return True
+    cleaned = str(filename).strip().lower()
+    return not cleaned.endswith((".mp4", ".webm", ".m4v"))
+
+
 def _stream_items(base_url: str, items: Iterable[Dict[str, Any]], prefix: str = "") -> List[Dict[str, Any]]:
     streams: List[Dict[str, Any]] = []
     for item in items:
         if not item.get("id"):
             continue
+        filename = item.get("name")
         streams.append({
             "name": ADDON_NAME,
             "title": _stream_title(item, prefix=prefix),
             "url": _stream_url(base_url, item),
             "behaviorHints": {
-                "filename": item.get("name"),
-                "notWebReady": False,
+                "filename": filename,
+                "notWebReady": _is_not_web_ready(filename),
             },
         })
     return streams
@@ -398,7 +419,11 @@ async def _authorized_stremio_user(access_token: Optional[str]) -> bool:
         admin = AppwriteAdmin()
         user = await to_thread(admin.verify_stremio_token, access_token)
         return user is not None
-    except Exception:
+    except AppwriteAdminError as error:
+        LOGGER.error("Stremio authorization config error: %s", error)
+        return False
+    except Exception as error:
+        LOGGER.warning("Stremio token verification failed: %s", error)
         return False
 
 
@@ -419,10 +444,36 @@ async def addon_link(request: Request, authorization: Optional[str] = Header(Non
 
     try:
         admin = AppwriteAdmin()
-        user = await to_thread(admin.get_user_from_jwt, jwt)
     except AppwriteAdminError as error:
+        LOGGER.error("Addon link config error: %s", error)
         raise HTTPException(status_code=503, detail="Addon service configuration is incomplete") from error
-    token = await to_thread(admin.create_stremio_token, user)
+
+    try:
+        user = await to_thread(admin.get_user_from_jwt, jwt)
+    except AppwriteException as error:
+        code = getattr(error, "code", None)
+        if code in (401, 403):
+            raise HTTPException(status_code=401, detail="Invalid or expired Appwrite JWT") from error
+        LOGGER.warning("Appwrite JWT verification failed (%s): %s", code, error)
+        raise HTTPException(status_code=401, detail="Session verification failed") from error
+    except AppwriteAdminError as error:
+        LOGGER.error("Addon link JWT error: %s", error)
+        raise HTTPException(status_code=401, detail="Invalid or expired Appwrite JWT") from error
+
+    email = str(user.get("email") or "").lower()
+    user_id = str(user.get("$id") or "")
+    if not user_id or not email or user.get("status") is not True:
+        raise HTTPException(status_code=403, detail="Account is not active")
+
+    if not await to_thread(admin.has_active_subscription, user_id, email):
+        raise HTTPException(status_code=403, detail="Active premium subscription required")
+
+    try:
+        token = await to_thread(admin.create_stremio_token, user)
+    except AppwriteAdminError as error:
+        LOGGER.error("Addon token signing error: %s", error)
+        raise HTTPException(status_code=503, detail="Addon service configuration is incomplete") from error
+
     return {"addonUrl": f"{_absolute_base_url(request)}/stremio/{token}/manifest.json"}
 
 
@@ -484,7 +535,7 @@ def _manifest_payload(authenticated: bool = True) -> Dict[str, Any]:
             "type": definition["type"],
             "id": catalog_id,
             "name": definition["name"],
-            "extra": _catalog_extra(),
+            "extra": _catalog_extra(allow_search=catalog_id in (CATALOG_MOVIES, CATALOG_SERIES)),
         }
         for catalog_id, definition in CATALOGS.items()
     ] if authenticated else []
@@ -576,6 +627,7 @@ async def _catalog_items(content_type: str, catalog_definition: Dict[str, Any], 
         return await _collection_items(
             content_type,
             page,
+            genre=genre,
             category="korean",
             sort_params=[("release_year", "desc"), ("updated_on", "desc"), ("rating", "desc")],
         )
@@ -584,6 +636,7 @@ async def _catalog_items(content_type: str, catalog_definition: Dict[str, Any], 
         return await _collection_items(
             content_type,
             page,
+            genre=genre,
             category="anime",
             sort_params=[("release_year", "desc"), ("updated_on", "desc"), ("rating", "desc")],
         )
